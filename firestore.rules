@@ -1,0 +1,167 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---- Reusable Hardened Primitives ----
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidRoomCode(code) {
+      return code is string && code.size() == 6 && code.matches('^[A-Z0-9]{6}$');
+    }
+
+    function isValidAvatarId(avatarId) {
+      return avatarId is string && avatarId in ['av1', 'av2', 'av3', 'av4', 'av5', 'av6', 'av7', 'av8', 'av9', 'av10', 'av11', 'av12'];
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // ---- Validation Blueprints (called on BOTH create & update) ----
+    function isValidUserProfile(data, expectedUid) {
+      return data.keys().hasAll(['ownerId', 'name', 'avatarId', 'gamesPlayed', 'wins', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'name', 'avatarId', 'gamesPlayed', 'wins', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == expectedUid && isValidId(data.ownerId)
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 20
+        && isValidAvatarId(data.avatarId)
+        && data.gamesPlayed is int && data.gamesPlayed >= 0 && data.gamesPlayed <= 100000
+        && data.wins is int && data.wins >= 0 && data.wins <= data.gamesPlayed
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMatchRecord(data, expectedUid) {
+      return data.keys().hasAll(['ownerId', 'roomCode', 'role', 'winner', 'won', 'playerCount', 'days', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'roomCode', 'role', 'winner', 'won', 'playerCount', 'days', 'createdAt'])
+        && data.ownerId is string && data.ownerId == expectedUid && isValidId(data.ownerId)
+        && isValidRoomCode(data.roomCode)
+        && data.role is string && data.role in ['mafia', 'doctor', 'citizen']
+        && data.winner is string && data.winner in ['mafia', 'town']
+        && data.won is bool
+        && data.playerCount is int && data.playerCount >= 6 && data.playerCount <= 16
+        && data.days is int && data.days >= 1 && data.days <= 50
+        && data.createdAt is timestamp;
+    }
+
+    function isValidRoomMetadata(data, expectedCode) {
+      return data.keys().hasAll(['roomCode', 'hostUid', 'status', 'playerCount', 'maxPlayers', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['roomCode', 'hostUid', 'status', 'playerCount', 'maxPlayers', 'createdAt', 'updatedAt'])
+        && data.roomCode is string && data.roomCode == expectedCode && isValidRoomCode(data.roomCode)
+        && data.hostUid is string && isValidId(data.hostUid)
+        && data.status is string && data.status in ['lobby', 'playing', 'finished']
+        && data.playerCount is int && data.playerCount >= 1 && data.playerCount <= 16
+        && data.maxPlayers is int && data.maxPlayers == 16
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // ---- Connectivity check (read-only) ----
+    match /test/connection {
+      allow get: if isSignedIn();
+      allow list, write: if false;
+    }
+
+    // ---- Owner-only user profiles ----
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().gamesPlayed == 0
+        && incoming().wins == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Edit nickname / avatar
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'avatarId', 'updatedAt'])
+          // Action: Record finished match outcome (+1 game, +0 or +1 win)
+          || (
+            incoming().diff(existing()).affectedKeys().hasOnly(['gamesPlayed', 'wins', 'updatedAt'])
+            && incoming().gamesPlayed == existing().gamesPlayed + 1
+            && (incoming().wins == existing().wins || incoming().wins == existing().wins + 1)
+          )
+        );
+
+      allow delete: if false;
+
+      // ---- Owner-only match history subcollection (Master Gate checks parent) ----
+      match /matches/{matchId} {
+        allow get: if isValidId(userId) && isValidId(matchId)
+          && isOwner(userId)
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow list: if isOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId) && isValidId(matchId)
+          && isOwner(userId)
+          && existsAfter(/databases/$(database)/documents/users/$(userId))
+          && isValidMatchRecord(incoming(), userId)
+          && incoming().createdAt == request.time;
+
+        allow update, delete: if false;
+      }
+    }
+
+    // ---- Public room lobby metadata (never holds roles or night actions) ----
+    match /rooms/{roomCode} {
+      allow get: if isValidRoomCode(roomCode) && isSignedIn();
+      allow list: if isSignedIn() && resource.data.hostUid == request.auth.uid;
+
+      allow create: if isValidRoomCode(roomCode)
+        && isVerified()
+        && isValidRoomMetadata(incoming(), roomCode)
+        && incoming().hostUid == request.auth.uid
+        && incoming().status == 'lobby'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidRoomCode(roomCode)
+        && isVerified()
+        && isValidRoomMetadata(incoming(), roomCode)
+        && existing().hostUid == request.auth.uid
+        && incoming().hostUid == existing().hostUid
+        && incoming().roomCode == existing().roomCode
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && existing().status != 'finished'
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'playerCount', 'updatedAt']);
+
+      allow delete: if isValidRoomCode(roomCode)
+        && isVerified()
+        && existing().hostUid == request.auth.uid;
+    }
+  }
+}

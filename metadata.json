@@ -1,0 +1,6 @@
+{
+  "name": "Mafiya — Tungi Shahar",
+  "description": "Onlayn ko‘p o‘yinchili Mafiya o‘yini. Serverda boshqariladigan rollar, taymerlar, ovoz berish va maxfiy chatlar bilan mobil ekranga mos tungi dizayn.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
